@@ -241,16 +241,43 @@ updateDensityKernel(const float3* __restrict__ d_pos, BoundaryParticles boundary
                     const float3* __restrict__ d_grad_coup_vect, int num_fluid,
                     SimulationParams params, float delta_time);
 
-/* Pipe inlet zone: both only simulate closed boxes.
- * Fluid whose position before integration had s = (x - origin) · axis below
- * zone_length moves at the prescribed speed along the axis, like a piston:
- *   v = speed * axis, x(t+dt) = x(t) + dt * v
+/* Pipe inlet zone. Fluid whose position before integration had
+ * s = (x - origin) · axis below zone_length keeps the cross-section part of
+ * its integrated velocity, so pressure can spread it toward rest density, and
+ * its along-pipe speed is set to the inflow speed:
+ *   v = v_integrated - (v_integrated · a) a + speed * a
+ *   x(t+dt) = x(t) + dt * v
  * Its pressure still pushes on the fluid downstream through Eqs. (2) and (16). */
 __global__ void applyInflowKernel(float3* __restrict__ d_pos,
                                   const float3* __restrict__ d_pos_before,
                                   float3* __restrict__ d_vel, int num_fluid,
                                   float3 origin, float3 axis, float zone_length,
                                   float speed, float delta_time);
+
+/* Pressure outlet zone, fluid with s = (x - origin) · axis >= outlet_start.
+ * Writes the outlet pressure into d_pressure and rho_0 into
+ * d_density_predicted. Either pointer may be null. Fixed pressure here enters
+ * the Jacobi sums and Eq. (2) of the fluid upstream as back-pressure. */
+__global__ void applyOutletPressureKernel(const float3* __restrict__ d_pos,
+                                          float* __restrict__ d_pressure,
+                                          float* __restrict__ d_density_predicted,
+                                          int num_fluid, float3 origin, float3 axis,
+                                          float outlet_start, float pressure,
+                                          float rest_density);
+
+/* Pressure outlet zone, after integration. Fluid whose position before
+ * integration was in the zone moves only along the axis, at the axial
+ * component of v_adv:
+ *   v = (v_adv · a) a,  x(t+dt) = x(t) + dt * v
+ * The zone pressure has missing neighbors past the open end and past the last
+ * wall ring, so its pressure force would push fluid out of the end and
+ * through the rim. Assumes the walls in the zone are parallel to the axis. */
+__global__ void applyOutletZoneKernel(float3* __restrict__ d_pos,
+                                      const float3* __restrict__ d_pos_before,
+                                      float3* __restrict__ d_vel,
+                                      const float3* __restrict__ d_vel_adv,
+                                      int num_fluid, float3 origin, float3 axis,
+                                      float outlet_start, float delta_time);
 
 /* Pipe outlet. Flags fluid to keep: 1 while
  * s = (x - origin) · axis <= outlet_s and x is inside the domain, otherwise 0. */

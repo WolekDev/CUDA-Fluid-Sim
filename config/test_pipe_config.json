@@ -47,6 +47,7 @@
         "inflow": {
             "speed": 0.5
         },
+        "jitter": false,
         "prefill": false
     }
 }

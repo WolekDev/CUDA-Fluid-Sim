@@ -37,7 +37,10 @@ public:
               const float* pressures, float4* dst, int count,
               ParticleColorMode color);
 
-    /* Min and max of the packed scalar. Empty input yields [0, 1]. */
+    /* Color range of the packed scalar. The low end is the average of the
+     * slowest 50 particles and the high end is the average of the fastest
+     * 50, so one outlier does not rescale the legend. Fewer than 50 particles
+     * uses every particle. Empty input yields [0, 1]. */
     ScalarRange scalarRange(const float4* packed, int count);
 
     /* Particles whose axial coordinate is within half_width of station. */
@@ -47,16 +50,16 @@ public:
 
 private:
     int capacity_ = 0;
-    float* d_block_min_ = nullptr;
-    float* d_block_max_ = nullptr;
+    float* d_scalar_ = nullptr;
+    float* d_scalar_sorted_ = nullptr;
+    void* d_sort_storage_ = nullptr;
+    size_t sort_storage_bytes_ = 0;
     int* d_probe_count_ = nullptr;
     float* d_probe_speed_ = nullptr;
     float* d_probe_axial_ = nullptr;
     float* d_probe_pressure_ = nullptr;
     float* d_probe_density_ = nullptr;
 
-    std::vector<float> h_block_min_;
-    std::vector<float> h_block_max_;
     std::vector<int> h_probe_count_;
     std::vector<float> h_probe_speed_;
     std::vector<float> h_probe_axial_;

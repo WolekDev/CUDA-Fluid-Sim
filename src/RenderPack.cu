@@ -1,5 +1,7 @@
 #include "RenderPack.cuh"
 
+#include <cub/device/device_radix_sort.cuh>
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -7,6 +9,7 @@
 namespace {
 
 constexpr int kBlockSize = 256;
+constexpr int kRangeSamples = 50;
 
 void checkCuda(cudaError_t error, const char* what) {
     if (error != cudaSuccess) {
@@ -34,37 +37,10 @@ __global__ void packParticlesKernel(const float3* positions,
     packed[index] = make_float4(position.x, position.y, position.z, scalar);
 }
 
-__global__ void scalarRangeKernel(const float4* packed, int count,
-                                  float* block_min, float* block_max) {
-    __shared__ float shared_min[kBlockSize];
-    __shared__ float shared_max[kBlockSize];
-
+__global__ void extractScalarKernel(const float4* packed, float* scalars, int count) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    float lo = 1.0e30f;
-    float hi = -1.0e30f;
-    if (index < count) {
-        const float scalar = packed[index].w;
-        lo = scalar;
-        hi = scalar;
-    }
-    shared_min[threadIdx.x] = lo;
-    shared_max[threadIdx.x] = hi;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            shared_min[threadIdx.x] =
-                fminf(shared_min[threadIdx.x], shared_min[threadIdx.x + stride]);
-            shared_max[threadIdx.x] =
-                fmaxf(shared_max[threadIdx.x], shared_max[threadIdx.x + stride]);
-        }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
-        block_min[blockIdx.x] = shared_min[0];
-        block_max[blockIdx.x] = shared_max[0];
-    }
+    if (index < count)
+        scalars[index] = packed[index].w;
 }
 
 __global__ void probeKernel(const float3* positions, const float3* velocities,
@@ -133,15 +109,18 @@ __global__ void probeKernel(const float3* positions, const float3* velocities,
 RenderPacker::~RenderPacker() { release(); }
 
 void RenderPacker::release() {
-    cudaFree(d_block_min_);
-    cudaFree(d_block_max_);
+    cudaFree(d_scalar_);
+    cudaFree(d_scalar_sorted_);
+    cudaFree(d_sort_storage_);
     cudaFree(d_probe_count_);
     cudaFree(d_probe_speed_);
     cudaFree(d_probe_axial_);
     cudaFree(d_probe_pressure_);
     cudaFree(d_probe_density_);
-    d_block_min_ = nullptr;
-    d_block_max_ = nullptr;
+    d_scalar_ = nullptr;
+    d_scalar_sorted_ = nullptr;
+    d_sort_storage_ = nullptr;
+    sort_storage_bytes_ = 0;
     d_probe_count_ = nullptr;
     d_probe_speed_ = nullptr;
     d_probe_axial_ = nullptr;
@@ -155,10 +134,13 @@ void RenderPacker::ensureCapacity(int max_particles) {
         return;
     release();
     const int blocks = (std::max(max_particles, 1) + kBlockSize - 1) / kBlockSize;
-    checkCuda(cudaMalloc(&d_block_min_, blocks * sizeof(float)),
-              "range min alloc");
-    checkCuda(cudaMalloc(&d_block_max_, blocks * sizeof(float)),
-              "range max alloc");
+    const int sort_count = std::max(max_particles, 1);
+    checkCuda(cudaMalloc(&d_scalar_, sort_count * sizeof(float)), "range scalar alloc");
+    checkCuda(cudaMalloc(&d_scalar_sorted_, sort_count * sizeof(float)),
+              "range sort alloc");
+    cub::DeviceRadixSort::SortKeys(nullptr, sort_storage_bytes_, d_scalar_,
+                                   d_scalar_sorted_, sort_count);
+    checkCuda(cudaMalloc(&d_sort_storage_, sort_storage_bytes_), "range sort storage");
     checkCuda(cudaMalloc(&d_probe_count_, blocks * sizeof(int)), "probe count alloc");
     checkCuda(cudaMalloc(&d_probe_speed_, blocks * sizeof(float)),
               "probe speed alloc");
@@ -168,8 +150,6 @@ void RenderPacker::ensureCapacity(int max_particles) {
               "probe pressure alloc");
     checkCuda(cudaMalloc(&d_probe_density_, blocks * sizeof(float)),
               "probe density alloc");
-    h_block_min_.resize(blocks);
-    h_block_max_.resize(blocks);
     h_probe_count_.resize(blocks);
     h_probe_speed_.resize(blocks);
     h_probe_axial_.resize(blocks);
@@ -193,22 +173,30 @@ ScalarRange RenderPacker::scalarRange(const float4* packed, int count) {
     if (count <= 0)
         return {};
     const int blocks = (count + kBlockSize - 1) / kBlockSize;
-    scalarRangeKernel<<<blocks, kBlockSize>>>(packed, count, d_block_min_,
-                                              d_block_max_);
-    checkCuda(cudaGetLastError(), "scalar range");
-    checkCuda(cudaMemcpy(h_block_min_.data(), d_block_min_, blocks * sizeof(float),
-                         cudaMemcpyDeviceToHost),
-              "scalar range min copy");
-    checkCuda(cudaMemcpy(h_block_max_.data(), d_block_max_, blocks * sizeof(float),
-                         cudaMemcpyDeviceToHost),
-              "scalar range max copy");
+    extractScalarKernel<<<blocks, kBlockSize>>>(packed, d_scalar_, count);
+    checkCuda(cudaGetLastError(), "scalar extract");
+    cub::DeviceRadixSort::SortKeys(d_sort_storage_, sort_storage_bytes_, d_scalar_,
+                                   d_scalar_sorted_, count);
+    checkCuda(cudaGetLastError(), "scalar sort");
 
-    float lo = h_block_min_[0];
-    float hi = h_block_max_[0];
-    for (int block = 1; block < blocks; ++block) {
-        lo = std::min(lo, h_block_min_[block]);
-        hi = std::max(hi, h_block_max_[block]);
+    const int samples = std::min(kRangeSamples, count);
+    float low_values[kRangeSamples];
+    float high_values[kRangeSamples];
+    checkCuda(cudaMemcpy(low_values, d_scalar_sorted_, samples * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              "scalar range low copy");
+    checkCuda(cudaMemcpy(high_values, d_scalar_sorted_ + (count - samples),
+                         samples * sizeof(float), cudaMemcpyDeviceToHost),
+              "scalar range high copy");
+
+    double low_sum = 0.0;
+    double high_sum = 0.0;
+    for (int sample = 0; sample < samples; ++sample) {
+        low_sum += low_values[sample];
+        high_sum += high_values[sample];
     }
+    float lo = static_cast<float>(low_sum / samples);
+    float hi = static_cast<float>(high_sum / samples);
     if (!(hi > lo)) {
         lo -= 0.5f;
         hi += 0.5f;

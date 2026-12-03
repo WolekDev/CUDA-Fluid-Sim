@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
+#include <cstdint>
+#include <random>
 #include <vector>
 
 /* Pipe geometry for static boundary particles. Neither PDF describes pipe
@@ -32,6 +34,14 @@ struct PipeInflow {
                               // 0 means four fluid rest spacings.
 };
 
+/* Pressure outlet. Fluid with s > length - zone_length holds this gauge
+ * pressure, so the fluid upstream sees back-pressure instead of an open end.
+ * Pressure is clamped at 0, so a throat can only dip as far as this value. */
+struct PipeOutflow {
+    float pressure = 0.0f;    // Pa (gauge). 0 disables the outlet zone.
+    float zone_length = 0.0f; // m. 0 means four fluid rest spacings.
+};
+
 struct PipeSpec {
     PipeShape shape = PipeShape::Circle;
     int sides = 0; // number of polygon sides, only for RegularPolygon (>= 3)
@@ -42,7 +52,11 @@ struct PipeSpec {
     int wall_layers = 1; // wall thickness in particles
     std::vector<PipeSegment> segments;
     PipeInflow inflow;
+    PipeOutflow outflow;
     bool prefill = false; // start with the pipe full of fluid
+    bool jitter = true;   // offset spawned fluid by a fraction of the rest spacing
+    bool has_seed = false; // false: choose the spawn seed from the clock
+    std::uint32_t seed = 0;
 };
 
 struct PipeWall {
@@ -101,6 +115,13 @@ std::vector<float3> generateCrossSection(const PipeSpec& spec, float axial_posit
  * continuity speed. */
 PipeFill generatePipeFill(const PipeSpec& spec, float lattice_spacing,
                           float wall_clearance);
+
+/* Offsets each lattice point in place. The cross-section shift is at most
+ * 0.2 spacings and the axial shift at most 0.1. An offset that leaves the
+ * clearance, or the pipe, is redrawn. A point that never lands inside keeps
+ * its lattice position, so the count and order do not change. */
+void jitterPipeFluid(const PipeSpec& spec, std::vector<float3>& positions,
+                     float spacing, float wall_clearance, std::mt19937& rng);
 
 /* Reads a "pipe" config block. Throws std::runtime_error on invalid input. */
 PipeSpec parsePipeSpec(const nlohmann::json& pipe);

@@ -6,8 +6,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Specify where NVCC is located
 set(CMAKE_CUDA_COMPILER "/usr/local/cuda-13.4/bin/nvcc")
 
-# Target the RTX 4060 Mobile architecture (Ada Lovelace, Compute Capability 8.9)
-set(CMAKE_CUDA_ARCHITECTURES 89)
+# Native cubins for every architecture this code can run on with CUDA 13.
+# 7.5 is Turing (GTX 16 / RTX 20), 8.6 is Ampere (RTX 30), 8.9 is Ada (RTX 40).
+# Each entry also embeds PTX, so a newer card compiles that PTX on first launch.
+# The kernels use no architecture-specific features, so the 8.9 image is the
+# same one a build for 8.9 alone would produce.
+set(CMAKE_CUDA_ARCHITECTURES 75 86 89)
 
 # Link the CUDA runtime into the executable. Must be set before project() so
 # nvcc does not also pull in the shared libcudart.
@@ -68,6 +72,7 @@ add_custom_target(CopyConfigs ALL
 # Define the main application target
 add_executable(FluidSim 
     src/main.cpp
+    src/ConfigPicker.cpp
     src/FluidSimulation.cu
     src/Kernels.cu
     src/PipeGenerator.cpp
@@ -153,10 +158,12 @@ set(FLUIDSIM_TESTS
     testPipePolygonWall
     testPipeTaperSpacing
     testPipeCrossSectionFill
+    testPipeSpawnJitter
     testPipeConfigLoading
     testPipeInflowEmission
     testPipeInflowZone
     testPipeOutflowRemoval
+    testPipeOutletPressure
 )
 foreach(test_name IN LISTS FLUIDSIM_TESTS)
     add_test(NAME ${test_name} COMMAND FluidSimTest ${test_name})

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1174,6 +1175,7 @@ void testPipeConfigParse() {
             {"length": 0.25, "start_area": 0.04, "end_area": 0.01, "ramp": "cosine"}
         ],
         "inflow": {"speed": 1.5, "zone_length": 0.2},
+        "outflow": {"pressure": 2500.0, "zone_length": 0.1},
         "prefill": true
     })");
     const PipeSpec spec = parsePipeSpec(config);
@@ -1186,8 +1188,20 @@ void testPipeConfigParse() {
     expectNear(spec.segments[0].end_area, 0.04f, "end_area defaults to start_area");
     expect(spec.segments[1].ramp == PipeRamp::Cosine, "ramp should parse");
     expectNear(spec.inflow.speed, 1.5f, "inflow speed");
+    expectNear(spec.outflow.pressure, 2500.0f, "outflow pressure");
+    expectNear(spec.outflow.zone_length, 0.1f, "outflow zone_length");
     expect(spec.prefill, "prefill should parse");
+    expect(spec.jitter, "jitter should default on");
+    expect(!spec.has_seed, "an omitted seed is chosen at startup");
     expectNear(pipeLength(spec), 0.75f, "pipe length is the sum of segments");
+
+    const PipeSpec seeded = parsePipeSpec(nlohmann::json::parse(R"({
+        "shape": "circle", "origin": [0, 0, 0], "wall_spacing": 0.02,
+        "segments": [{"length": 1, "start_area": 1}],
+        "jitter": false, "seed": 42
+    })"));
+    expect(!seeded.jitter, "jitter should turn off");
+    expect(seeded.has_seed && seeded.seed == 42, "seed should parse");
 
     const auto throws = [](const char* text) {
         try {
@@ -1207,6 +1221,22 @@ void testPipeConfigParse() {
     expect(throws(R"({"origin": [0,0,0], "wall_spacing": 0.02,
                       "segments": [{"length": 1, "start_area": -1}]})"),
            "negative areas should be rejected");
+    expect(throws(R"({"origin": [0,0,0], "wall_spacing": 0.02,
+                      "segments": [{"length": 1, "start_area": 1}],
+                      "outflow": {"pressure": -1}})"),
+           "negative outlet pressure should be rejected");
+    expect(throws(R"({"origin": [0,0,0], "wall_spacing": 0.02,
+                      "segments": [{"length": 1, "start_area": 1}],
+                      "outflow": {"pressure": 100, "zone_length": 1}})"),
+           "an outlet zone as long as the pipe should be rejected");
+    expect(throws(R"({"origin": [0,0,0], "wall_spacing": 0.02,
+                      "segments": [{"length": 1, "start_area": 1}],
+                      "seed": -1})"),
+           "a negative seed should be rejected");
+    expect(throws(R"({"origin": [0,0,0], "wall_spacing": 0.02,
+                      "segments": [{"length": 1, "start_area": 1}],
+                      "seed": 4294967296})"),
+           "a seed above 32 bits should be rejected");
     std::cout << "[Pass] pipe config parses and validates\n";
 }
 
@@ -1358,6 +1388,50 @@ void testPipeCrossSectionFill() {
     std::cout << "[Pass] cross-section fill stays inside and obeys continuity\n";
 }
 
+void testPipeSpawnJitter() {
+    std::cout << "\n[TEST] testPipeSpawnJitter\n";
+    const PipeSpec square = straightPipe(PipeShape::RegularPolygon, 4, 0.04f, 0.5f);
+    const float spacing = 0.02f;
+    const float clearance = 0.03f;
+    const std::vector<float3> lattice =
+        generateCrossSection(square, 0.25f, spacing, clearance);
+
+    const auto jitter = [&](unsigned seed) {
+        std::mt19937 rng(seed);
+        std::vector<float3> positions = lattice;
+        jitterPipeFluid(square, positions, spacing, clearance, rng);
+        return positions;
+    };
+    const std::vector<float3> first = jitter(7);
+    const std::vector<float3> repeat = jitter(7);
+    const std::vector<float3> other = jitter(8);
+    expect(first.size() == lattice.size(), "jitter should keep every particle");
+
+    const float axial_limit = 0.1f * spacing + 1.0e-5f;
+    const float lateral_limit = 0.2f * spacing * std::sqrt(2.0f) + 1.0e-5f;
+    int moved = 0;
+    bool seed_changes_layout = false;
+    for (size_t i = 0; i < lattice.size(); ++i) {
+        const Local original = localCoordinates(square, lattice[i]);
+        const Local shifted = localCoordinates(square, first[i]);
+        expect(std::fabs(shifted.s - original.s) <= axial_limit,
+               "axial jitter should stay within 0.1 spacings");
+        expect(std::hypot(shifted.x - original.x, shifted.y - original.y) <= lateral_limit,
+               "cross-section jitter should stay within 0.2 spacings");
+        expect(polygonSupport(square, shifted.x, shifted.y) <= 0.07 + 1.0e-5,
+               "jittered fluid should stay inside the clearance");
+        expectNear3(repeat[i], first[i], "the same seed should repeat the layout");
+        if (std::fabs(shifted.s - original.s) > 1.0e-6 ||
+            std::hypot(shifted.x - original.x, shifted.y - original.y) > 1.0e-6)
+            ++moved;
+        if (first[i].x != other[i].x || first[i].y != other[i].y || first[i].z != other[i].z)
+            seed_changes_layout = true;
+    }
+    expect(moved > 0, "jitter should move particles off the lattice");
+    expect(seed_changes_layout, "a different seed should place particles differently");
+    std::cout << "[Pass] spawn jitter stays inside and follows the seed\n";
+}
+
 void testPipeConfigLoading() {
     std::cout << "\n[TEST] testPipeConfigLoading\n";
     FluidSimulation sim;
@@ -1427,8 +1501,10 @@ void testPipeInflowZone() {
     for (size_t i = 0; i < positions.size(); ++i) {
         const float s = pipeAxialCoordinate(spec, positions[i]);
         expect(s < spec.inflow.zone_length, "fluid left the zone too early");
-        expectNear3(velocities[i], make_float3(spec.inflow.speed, 0.0f, 0.0f),
-                    "zone velocity " + std::to_string(i));
+        const float axial = velocities[i].x * spec.axis.x + velocities[i].y * spec.axis.y +
+                            velocities[i].z * spec.axis.z;
+        expectNear(axial, spec.inflow.speed,
+                   "zone axial speed " + std::to_string(i));
     }
 
     const float first = pipeAxialCoordinate(spec, positions[0]);
@@ -1468,6 +1544,51 @@ void testPipeOutflowRemoval() {
     std::cout << "[Pass] the outlet removes fluid and compacts the buffers\n";
 }
 
+void testPipeOutletPressure() {
+    std::cout << "\n[TEST] testPipeOutletPressure\n";
+    FluidSimulation sim;
+    sim.initialize("config/test_outlet_config.json");
+    const PipeSpec& spec = *sim.getPipe();
+    // Pipe runs from x = 0.1 to x = 0.8, so the outlet zone starts at x = 0.7.
+    // The upstream particle is within one support radius of the zone particle.
+    const std::vector<float3> particles = {
+        make_float3(0.715f, 0.5f, 0.5f), // in the outlet zone
+        make_float3(0.690f, 0.5f, 0.5f), // just upstream of it
+    };
+    sim.uploadTestParticles(particles);
+    sim.update(0.005f);
+
+    expect(sim.getActiveParticleCount() == 2, "both particles should stay in the pipe");
+    const auto pressures = sim.copyPressureToHost();
+    const auto velocities = sim.copyVelocitiesToHost();
+    expectNear(pressures[0], spec.outflow.pressure,
+               "the outlet zone should hold the configured pressure");
+    expect(velocities[1].x < 0.0f,
+           "outlet pressure should push upstream fluid back toward the inlet");
+    expect(std::fabs(velocities[0].x) < 1.0e-4f,
+           "the zone particle should not be pushed out of the open end");
+
+    // Near the rim: the zone pressure pushes outward where the wall ends, and
+    // fluid with sideways velocity would leave through the side of the pipe.
+    const std::vector<float3> rim = {
+        make_float3(0.795f, 0.5f, 0.5f),
+        make_float3(0.790f, 0.52f, 0.5f),
+    };
+    sim.uploadTestParticles(rim);
+    sim.uploadTestVelocities({make_float3(0.0f, 0.4f, 0.0f), make_float3(0.0f, 0.4f, 0.0f)});
+    sim.update(0.005f);
+    const auto rim_positions = sim.copyPositionsToHost();
+    const auto rim_velocities = sim.copyVelocitiesToHost();
+    for (size_t i = 0; i < rim_positions.size(); ++i) {
+        expectNear3(make_float3(0.0f, rim_velocities[i].y, rim_velocities[i].z),
+                    make_float3(0.0f, 0.0f, 0.0f),
+                    "zone fluid moves only along the axis " + std::to_string(i));
+        expectNear(rim_positions[i].y, rim[i].y, "zone fluid keeps its radius");
+    }
+    sim.cleanup();
+    std::cout << "[Pass] the outlet zone holds its pressure and pushes back upstream\n";
+}
+
 int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"testInitializationAndMemory", testInitializationAndMemory},
@@ -1495,10 +1616,12 @@ int main(int argc, char** argv) {
         {"testPipePolygonWall", testPipePolygonWall},
         {"testPipeTaperSpacing", testPipeTaperSpacing},
         {"testPipeCrossSectionFill", testPipeCrossSectionFill},
+        {"testPipeSpawnJitter", testPipeSpawnJitter},
         {"testPipeConfigLoading", testPipeConfigLoading},
         {"testPipeInflowEmission", testPipeInflowEmission},
         {"testPipeInflowZone", testPipeInflowZone},
         {"testPipeOutflowRemoval", testPipeOutflowRemoval},
+        {"testPipeOutletPressure", testPipeOutletPressure},
     };
 
     try {

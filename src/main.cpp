@@ -1,3 +1,4 @@
+#include "ConfigPicker.hpp"
 #include "FluidSimulation.cuh"
 #include "FluidView.hpp"
 #include "PipeGenerator.hpp"
@@ -54,9 +55,19 @@ void installQuitHandlers() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string config = argc > 1 ? argv[1] : "config/settings.json";
     installQuitHandlers();
     try {
+        std::string config;
+        if (argc > 1) {
+            config = argv[1];
+        } else {
+            config = pickConfigFile([] { return g_quit != 0; });
+            if (config.empty()) {
+                g_cleanup_done = 1;
+                return 0;
+            }
+        }
+
         FluidSimulation simulation;
         simulation.initialize(config);
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -379,6 +380,46 @@ PipeFill generatePipeFill(const PipeSpec& spec, float lattice_spacing,
     return fill;
 }
 
+/* Cross-section offset up to this fraction of the rest spacing. The axial
+ * offset is half of that, so sheets are not flat and neighbors still stay
+ * about one spacing apart. */
+constexpr float kJitterLateralFraction = 0.2f;
+constexpr float kJitterAxialFraction = 0.1f;
+constexpr int kJitterAttempts = 32;
+
+void jitterPipeFluid(const PipeSpec& spec, std::vector<float3>& positions,
+                     float spacing, float wall_clearance, std::mt19937& rng) {
+    if (spacing <= 0.0f || positions.empty())
+        return;
+
+    const CrossSectionFrame frame = makeCrossSectionFrame(spec);
+    const double length = pipeLength(spec);
+    const float lateral = kJitterLateralFraction * spacing;
+    const float axial = kJitterAxialFraction * spacing;
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+
+    for (float3& position : positions) {
+        const Vec3 relative = add(toVec3(position), scale(frame.origin, -1.0));
+        const double axial_position = dot(relative, frame.axis);
+        const double u_offset = dot(relative, frame.u);
+        const double w_offset = dot(relative, frame.w);
+        for (int attempt = 0; attempt < kJitterAttempts; ++attempt) {
+            const double shifted_axial =
+                axial_position + static_cast<double>(unit(rng) * axial);
+            const double shifted_u = u_offset + static_cast<double>(unit(rng) * lateral);
+            const double shifted_w = w_offset + static_cast<double>(unit(rng) * lateral);
+            if (shifted_axial < 0.0 || shifted_axial > length)
+                continue;
+            if (!insideOutlineWithClearance(
+                    spec, innerCircumradiusAt(spec, shifted_axial), shifted_u, shifted_w,
+                    wall_clearance))
+                continue;
+            position = toWorld(frame, shifted_axial, shifted_u, shifted_w);
+            break;
+        }
+    }
+}
+
 PipeSpec parsePipeSpec(const nlohmann::json& pipe) {
     PipeSpec spec;
 
@@ -451,6 +492,26 @@ PipeSpec parsePipeSpec(const nlohmann::json& pipe) {
         if (spec.inflow.speed < 0.0f || spec.inflow.zone_length < 0.0f)
             throw std::runtime_error("pipe inflow speed and zone_length must be >= 0");
     }
+    if (pipe.contains("outflow")) {
+        const auto& outflow_json = pipe.at("outflow");
+        spec.outflow.pressure = outflow_json.value("pressure", 0.0f);
+        spec.outflow.zone_length = outflow_json.value("zone_length", 0.0f);
+        if (spec.outflow.pressure < 0.0f || spec.outflow.zone_length < 0.0f)
+            throw std::runtime_error("pipe outflow pressure and zone_length must be >= 0");
+        if (spec.outflow.zone_length >= pipeLength(spec))
+            throw std::runtime_error("pipe outflow zone_length must be shorter than the pipe");
+    }
     spec.prefill = pipe.value("prefill", false);
+    spec.jitter = pipe.value("jitter", true);
+    if (pipe.contains("seed")) {
+        const nlohmann::json& seed_json = pipe.at("seed");
+        if (!seed_json.is_number_integer())
+            throw std::runtime_error("pipe.seed must be an integer");
+        const long long seed = seed_json.get<long long>();
+        if (seed < 0 || seed > 4294967295LL)
+            throw std::runtime_error("pipe.seed must be from 0 to 4294967295");
+        spec.has_seed = true;
+        spec.seed = static_cast<std::uint32_t>(seed);
+    }
     return spec;
 }

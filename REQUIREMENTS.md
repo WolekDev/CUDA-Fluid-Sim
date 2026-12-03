@@ -2,7 +2,7 @@
 
 GLAD, Dear ImGui, nlohmann/json, and GLFW are in `libraries/`. Install the items below for your system, then build from the repository root. The viewer needs an NVIDIA GPU and a display. Tests need only the compiler and the CUDA toolkit.
 
-`CMakeLists.txt` requires CUDA toolkit 13.4, looks for `nvcc` at `/usr/local/cuda-13.4/bin/nvcc`, and compiles for compute capability 8.9 (RTX 40-series, including the RTX 4060). A different toolkit path or a different GPU means editing those two lines before configuring.
+`CMakeLists.txt` requires CUDA toolkit 13.4 and looks for `nvcc` at `/usr/local/cuda-13.4/bin/nvcc`. It compiles native code for compute capability 7.5, 8.6, and 8.9, which covers GTX 16-series, RTX 20-series, RTX 30-series, and RTX 40-series. CUDA 13 cannot target anything older than 7.5. A different toolkit path means editing `CMAKE_CUDA_COMPILER` before configuring. Running FluidSim with no arguments opens a window on the folder you launched it from and lists the JSON files there. Passing a path skips that window.
 
 ## Linux and WSL
 
@@ -28,6 +28,7 @@ On native Linux, the matching driver package is `cuda-drivers` from that same re
 ```bash
 cmake -S . -B build
 cmake --build build -j
+./build/FluidSim
 ./build/FluidSim config/settings.json
 ./build/FluidSimTest
 ```
@@ -49,6 +50,7 @@ Before configuring, point `CMAKE_CUDA_COMPILER` in `CMakeLists.txt` at the Windo
 ```bat
 cmake -S . -B build
 cmake --build build --config Release
+build\Release\FluidSim.exe
 build\Release\FluidSim.exe config\settings.json
 build\Release\FluidSimTest.exe
 ```

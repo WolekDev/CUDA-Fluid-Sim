@@ -4,8 +4,10 @@
 #include "PipeGenerator.hpp"
 #include "SimulationParams.cuh"
 #include <algorithm>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,8 @@ private:
     std::vector<float3> h_inflow_layer; // one cross-section of inlet fluid
     float h_inflow_distance = 0.0f;     // inlet travel since the last layer
     bool h_capacity_warned = false;
+    std::mt19937 h_spawn_rng;
+    std::uint32_t h_spawn_seed = 0;
 
     // Grid sizing metadata calculated on host during initialization
     int h_grid_width = 0;
@@ -93,10 +97,14 @@ private:
     }
 
     void loadPipe(const PipeSpec& spec);
+    void seedFluidSpawner();
     bool appendFluidParticles(const std::vector<float3>& positions,
                               const std::vector<float3>& velocities);
     void emitInflow(float delta_time);
     void removeOutflowParticles();
+    bool outletActive() const { return h_pipe && h_pipe->outflow.pressure > 0.0f; }
+    float outletStart() const;
+    void applyOutletPressure(float* pressure, float* density_predicted, int count);
 
 public:
     FluidSimulation() = default;

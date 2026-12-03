@@ -639,8 +639,8 @@ __global__ void integrateKernel(
                                   pos.z + delta_time * vel_new.z);
 }
 
-/* Pipe inlet zone. Overrides the integrated velocity and
- * position of fluid that started the step inside the zone. */
+/* Pipe inlet zone. Keeps the cross-section part of the integrated velocity
+ * and replaces the along-pipe part with the inflow speed. */
 __global__ void applyInflowKernel(float3* __restrict__ d_pos,
                                   const float3* __restrict__ d_pos_before,
                                   float3* __restrict__ d_vel, int num_fluid,
@@ -654,11 +654,55 @@ __global__ void applyInflowKernel(float3* __restrict__ d_pos,
     if (dot3(subtract3(before, origin), axis) >= zone_length)
         return;
 
-    const float3 vel = make_float3(speed * axis.x, speed * axis.y, speed * axis.z);
+    const float3 integrated = d_vel[idx];
+    const float along = dot3(integrated, axis);
+    const float3 vel = make_float3(integrated.x + (speed - along) * axis.x,
+                                   integrated.y + (speed - along) * axis.y,
+                                   integrated.z + (speed - along) * axis.z);
     d_vel[idx] = vel;
     d_pos[idx] = make_float3(before.x + delta_time * vel.x,
                              before.y + delta_time * vel.y,
                              before.z + delta_time * vel.z);
+}
+
+__global__ void applyOutletPressureKernel(const float3* __restrict__ d_pos,
+                                          float* __restrict__ d_pressure,
+                                          float* __restrict__ d_density_predicted,
+                                          int num_fluid, float3 origin, float3 axis,
+                                          float outlet_start, float pressure,
+                                          float rest_density) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_fluid)
+        return;
+    if (dot3(subtract3(d_pos[idx], origin), axis) < outlet_start)
+        return;
+    if (d_pressure != nullptr)
+        d_pressure[idx] = pressure;
+    if (d_density_predicted != nullptr)
+        d_density_predicted[idx] = rest_density;
+}
+
+__global__ void applyOutletZoneKernel(float3* __restrict__ d_pos,
+                                      const float3* __restrict__ d_pos_before,
+                                      float3* __restrict__ d_vel,
+                                      const float3* __restrict__ d_vel_adv,
+                                      int num_fluid, float3 origin, float3 axis,
+                                      float outlet_start, float delta_time) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_fluid)
+        return;
+
+    const float3 before = d_pos_before[idx];
+    if (dot3(subtract3(before, origin), axis) < outlet_start)
+        return;
+
+    const float axial_speed = dot3(d_vel_adv[idx], axis);
+    const float3 kept =
+        make_float3(axial_speed * axis.x, axial_speed * axis.y, axial_speed * axis.z);
+    d_vel[idx] = kept;
+    d_pos[idx] = make_float3(before.x + delta_time * kept.x,
+                             before.y + delta_time * kept.y,
+                             before.z + delta_time * kept.z);
 }
 
 /* Pipe outlet */

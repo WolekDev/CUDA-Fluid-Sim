@@ -32,3 +32,7 @@ FluidSimTest
 # Debug files
 .pydeps/
 *.py
+
+# Windows download marks. They appear as extra files when a download is copied
+# onto a filesystem that cannot store alternate data streams.
+*:Zone.Identifier

@@ -144,11 +144,54 @@ std::vector<float> outlineOffsets(const PipeSpec& spec, float circumradius) {
     return offsets;
 }
 
-float outlineSupport(const std::vector<float>& offsets) {
-    float support = 0.0f;
-    for (size_t index = 1; index < offsets.size(); index += 2)
-        support = std::max(support, std::fabs(offsets[index]));
-    return support;
+/* Vertical limits of the outline. A polygon with an odd number of sides has a
+ * corner on one side of the center and a flat on the other, so the two are
+ * not mirrors of each other. */
+struct OutlineExtent {
+    float min_w = 0.0f;
+    float max_w = 0.0f;
+};
+
+OutlineExtent outlineExtent(const std::vector<float>& offsets) {
+    OutlineExtent extent;
+    if (offsets.size() < 2)
+        return extent;
+    extent.min_w = offsets[1];
+    extent.max_w = offsets[1];
+    for (size_t index = 3; index < offsets.size(); index += 2) {
+        extent.min_w = std::min(extent.min_w, offsets[index]);
+        extent.max_w = std::max(extent.max_w, offsets[index]);
+    }
+    return extent;
+}
+
+/* Width and height of the inner outline at one station. A circle uses the
+ * diameter. A polygon uses its corners, so a flat and a point are measured
+ * as drawn. */
+struct SectionSize {
+    float width = 0.0f;
+    float height = 0.0f;
+};
+
+SectionSize crossSectionSize(const PipeSpec& spec, float axial_position) {
+    const float radius = pipeCircumradiusAt(spec, axial_position);
+    if (spec.shape == PipeShape::Circle)
+        return {2.0f * radius, 2.0f * radius};
+
+    const std::vector<float> offsets = outlineOffsets(spec, radius);
+    if (offsets.size() < 2)
+        return {};
+    float min_u = offsets[0];
+    float max_u = offsets[0];
+    float min_w = offsets[1];
+    float max_w = offsets[1];
+    for (size_t index = 2; index + 1 < offsets.size(); index += 2) {
+        min_u = std::min(min_u, offsets[index]);
+        max_u = std::max(max_u, offsets[index]);
+        min_w = std::min(min_w, offsets[index + 1]);
+        max_w = std::max(max_w, offsets[index + 1]);
+    }
+    return {max_u - min_u, max_w - min_w};
 }
 
 const char* kParticleVertex = R"glsl(
@@ -524,12 +567,12 @@ std::vector<float> longitudinalWalls(const PipeSpec& spec, float length) {
     lower.reserve(kStations * 2);
     for (int station = 0; station < kStations; ++station) {
         const float s = length * station / (kStations - 1);
-        const float support =
-            outlineSupport(outlineOffsets(spec, pipeCircumradiusAt(spec, s)));
+        const OutlineExtent extent =
+            outlineExtent(outlineOffsets(spec, pipeCircumradiusAt(spec, s)));
         upper.push_back(s);
-        upper.push_back(support);
+        upper.push_back(extent.max_w);
         lower.push_back(s);
-        lower.push_back(-support);
+        lower.push_back(extent.min_w);
     }
     upper.insert(upper.end(), lower.begin(), lower.end());
     return upper;
@@ -757,24 +800,33 @@ void drawPanel(FluidViewState& gpu, const FluidSimulation& simulation, ViewUi& u
     drawLegend(gpu.range, ui.color);
 
     ImGui::Separator();
+    if (gpu.has_pipe)
+        ImGui::Text("Length %.3f m", gpu.pipe_length);
     ImGui::TextUnformatted("Axial probe");
     ImGui::SliderFloat("Station s", &ui.probe_s, 0.0f, gpu.pipe_length, "%.3f m");
     ImGui::SliderFloat("Slab", &ui.slab_spacings, 0.5f, 8.0f, "%.1f spacings");
     ImGui::Text("In slab %d", gpu.stats.count);
     ImGui::Text("Mean speed %.4f m/s", gpu.stats.mean_speed);
     ImGui::Text("Mean axial %.4f m/s", gpu.stats.mean_axial_speed);
-    ImGui::Text("Mean pressure %.3f", gpu.stats.mean_pressure);
-    ImGui::Text("Mean density %.2f", gpu.stats.mean_density);
+    ImGui::Text("Mean pressure %.3f Pa", gpu.stats.mean_pressure);
+    ImGui::Text("Mean density %.2f kg/m^3", gpu.stats.mean_density);
 
     if (gpu.has_pipe) {
         const PipeSpec& spec = *simulation.getPipe();
         const float area = pipeAreaAt(spec, ui.probe_s);
         const float inlet_area = pipeAreaAt(spec, 0.0f);
+        const SectionSize section = crossSectionSize(spec, ui.probe_s);
         ImGui::Text("Area %.5f m^2", area);
+        ImGui::Text("Section height %.4f m", section.height);
+        ImGui::Text("Section width %.4f m", section.width);
         if (area > 0.0f) {
             const float continuity = spec.inflow.speed * inlet_area / area;
             ImGui::Text("Continuity %.4f m/s", continuity);
         }
+        if (spec.outflow.pressure > 0.0f)
+            ImGui::Text("Outlet pressure %.0f Pa", spec.outflow.pressure);
+        else
+            ImGui::TextUnformatted("Outlet: open (0 Pa)");
     } else {
         ImGui::TextUnformatted("No pipe in this config.");
     }

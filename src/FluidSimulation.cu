@@ -2,7 +2,9 @@
 #include "Kernels.cuh"
 #include <cub/cub.cuh>
 #include <cub/device/device_radix_sort.cuh>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -222,21 +224,53 @@ void FluidSimulation::loadPipe(const PipeSpec& spec) {
     h_pipe = spec;
     if (h_pipe->inflow.zone_length <= 0.0f)
         h_pipe->inflow.zone_length = 4.0f * h_fluid_spacing;
+    if (h_pipe->outflow.pressure > 0.0f && h_pipe->outflow.zone_length <= 0.0f)
+        h_pipe->outflow.zone_length =
+            std::min(4.0f * h_fluid_spacing, 0.5f * pipeLength(spec));
+    if (h_pipe->outflow.pressure > 0.0f) {
+        const float length = pipeLength(spec);
+        const float zone_start = length - h_pipe->outflow.zone_length;
+        const float start_radius = pipeCircumradiusAt(spec, zone_start);
+        const float end_radius = pipeCircumradiusAt(spec, length);
+        if (std::fabs(start_radius - end_radius) > 0.5f * h_fluid_spacing) {
+            std::cerr << "Warning: the outlet zone overlaps a tapered segment. "
+                         "Fluid there moves along the axis and can run into the "
+                         "wall; end the pipe with a straight segment longer than "
+                         "outflow.zone_length.\n";
+        }
+    }
 
     // Keep fluid one rest spacing from the wall particle centers.
     const float inset = h_fluid_spacing;
     h_inflow_layer =
         generateCrossSection(spec, 0.5f * h_fluid_spacing, h_fluid_spacing, inset);
     h_active_particle_count = 0;
+    seedFluidSpawner();
 
     if (spec.prefill) {
-        const PipeFill fill = generatePipeFill(spec, h_fluid_spacing, inset);
+        PipeFill fill = generatePipeFill(spec, h_fluid_spacing, inset);
+        if (h_pipe->jitter)
+            jitterPipeFluid(*h_pipe, fill.positions, h_fluid_spacing, inset, h_spawn_rng);
         if (!appendFluidParticles(fill.positions, fill.velocities)) {
             throw std::runtime_error(
                 "Prefilling the pipe needs " + std::to_string(fill.positions.size()) +
                 " fluid particles, more than max_particles.");
         }
     }
+}
+
+/* Picks the spawn seed and prints it when jitter is on, so a run can be
+ * repeated by writing that number into pipe.seed. */
+void FluidSimulation::seedFluidSpawner() {
+    if (h_pipe->has_seed) {
+        h_spawn_seed = h_pipe->seed;
+    } else {
+        const auto ticks = std::chrono::system_clock::now().time_since_epoch().count();
+        h_spawn_seed = static_cast<std::uint32_t>(static_cast<unsigned long long>(ticks));
+    }
+    h_spawn_rng.seed(h_spawn_seed);
+    if (h_pipe->jitter)
+        std::cout << "Spawn jitter seed " << h_spawn_seed << '\n';
 }
 
 /* Appends fluid particles after the active ones. Returns false if they do
@@ -274,11 +308,30 @@ void FluidSimulation::emitInflow(float delta_time) {
     h_inflow_distance += speed * delta_time;
     while (h_inflow_distance >= h_fluid_spacing) {
         h_inflow_distance -= h_fluid_spacing;
-        if (!appendFluidParticles(h_inflow_layer, velocities) && !h_capacity_warned) {
+        std::vector<float3> layer = h_inflow_layer;
+        if (h_pipe->jitter)
+            jitterPipeFluid(*h_pipe, layer, h_fluid_spacing, h_fluid_spacing, h_spawn_rng);
+        if (!appendFluidParticles(layer, velocities) && !h_capacity_warned) {
             std::cerr << "Inlet paused: max_particles reached.\n";
             h_capacity_warned = true;
         }
     }
+}
+
+float FluidSimulation::outletStart() const {
+    return pipeLength(*h_pipe) - h_pipe->outflow.zone_length;
+}
+
+/* Holds the outlet zone at the configured pressure. Does nothing without a
+ * pressure outlet. */
+void FluidSimulation::applyOutletPressure(float* pressure, float* density_predicted,
+                                          int count) {
+    if (!outletActive() || count <= 0)
+        return;
+    const int gridSize = (count + kBlockSize - 1) / kBlockSize;
+    applyOutletPressureKernel<<<gridSize, kBlockSize>>>(
+        d_pos, pressure, density_predicted, count, h_pipe->origin, h_pipe->axis,
+        outletStart(), h_pipe->outflow.pressure, h_params.rest_density);
 }
 
 /* Removes fluid past the outlet or outside the domain, keeping the order of
@@ -347,6 +400,7 @@ void FluidSimulation::update(float delta_time) {
         d_pos, boundary, d_vel_adv, d_density, d_density_adv, d_grad_coup_vect,
         d_values_out, d_cell_start_indices, d_cell_end_indices, d_pressure,
         d_pressure_prev, d_diag_coeff, current_particles, h_params, delta_time);
+    applyOutletPressure(d_pressure, nullptr, current_particles);
 
     // Pressure loop
     int l = 0;
@@ -369,6 +423,7 @@ void FluidSimulation::update(float delta_time) {
             current_particles, h_params, delta_time);
         cudaMemcpy(d_pressure, d_pressure_next,
                    current_particles * sizeof(float), cudaMemcpyDeviceToDevice);
+        applyOutletPressure(d_pressure, nullptr, current_particles);
 
         // Update density from the pressure assigned for this iteration.
         updateDensityKernel<<<gridSize, kBlockSize>>>(
@@ -376,6 +431,9 @@ void FluidSimulation::update(float delta_time) {
             d_density_predicted, d_values_out, d_cell_start_indices,
             d_cell_end_indices, d_sum_movement_pressure, d_grad_coup_vect,
             current_particles, h_params, delta_time);
+        // The outlet zone's pressure is imposed, not solved, so keep it out
+        // of the convergence average.
+        applyOutletPressure(nullptr, d_density_predicted, current_particles);
 
         // Compute average predicted fluid density via CUB parallel reduction
         cub::DeviceReduce::Sum(
@@ -408,6 +466,14 @@ void FluidSimulation::update(float delta_time) {
             d_pos, d_pos_next, d_vel, current_particles, h_pipe->origin,
             h_pipe->axis, h_pipe->inflow.zone_length, h_pipe->inflow.speed,
             delta_time);
+    }
+
+    // Pressure outlet: fluid in the zone is a pressure boundary, not pushed
+    // out of the open end by it.
+    if (outletActive()) {
+        applyOutletZoneKernel<<<gridSize, kBlockSize>>>(
+            d_pos, d_pos_next, d_vel, d_vel_adv, current_particles, h_pipe->origin,
+            h_pipe->axis, outletStart(), delta_time);
     }
 
     // Save current pressure as previous pressure for the next frame
